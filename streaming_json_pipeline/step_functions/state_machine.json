@@ -1,0 +1,69 @@
+{
+  "Comment": "JSON Flattening Pipeline — EMR Serverless orchestration. DA-12 Fix: spark_args is a pre-built list from Lambda ($.spark_args), replacing the invalid States.Array() intrinsic with mixed literals and JSONPath.",
+  "StartAt": "StartEMRServerlessJob",
+  "States": {
+    "StartEMRServerlessJob": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::emr-serverless:startJobRun.sync:2",
+      "Parameters": {
+        "ApplicationId.$": "$.emr_app_id",
+        "ExecutionRoleArn.$": "$.emr_job_role_arn",
+        "Name.$": "$.batch_id",
+        "JobDriver": {
+          "SparkSubmit": {
+            "EntryPoint.$": "$.spark_script",
+            "EntryPointArguments.$": "$.spark_args",
+            "SparkSubmitParameters": "--conf spark.executor.cores=4 --conf spark.executor.memory=8g --conf spark.driver.cores=2 --conf spark.driver.memory=4g --conf spark.dynamicAllocation.enabled=true --conf spark.dynamicAllocation.minExecutors=1 --conf spark.dynamicAllocation.maxExecutors=50"
+          }
+        },
+        "ConfigurationOverrides": {
+          "MonitoringConfiguration": {
+            "CloudWatchLoggingConfiguration": {
+              "Enabled": true,
+              "LogGroupName": "/aws/emr-serverless/json-pipeline",
+              "LogStreamNamePrefix.$": "$.batch_id"
+            },
+            "S3MonitoringConfiguration": {
+              "LogUri.$": "States.Format('s3://{}/emr-logs/{}/', $.output_bucket, $.batch_id)"
+            }
+          }
+        }
+      },
+      "Retry": [
+        {
+          "ErrorEquals": ["States.TaskFailed", "EMR.AmazonEMRServerlessException"],
+          "IntervalSeconds": 30,
+          "MaxAttempts": 2,
+          "BackoffRate": 2.0
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "Next": "NotifyFailure",
+          "ResultPath": "$.error"
+        }
+      ],
+      "Next": "BatchSucceeded"
+    },
+    "BatchSucceeded": {
+      "Type": "Succeed",
+      "Comment": "All files in batch processed successfully"
+    },
+    "NotifyFailure": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::sns:publish",
+      "Parameters": {
+        "TopicArn": "${AlertSnsTopicArn}",
+        "Subject": "JSON Pipeline Batch Failed",
+        "Message.$": "States.Format('Batch {} failed after retries. Error: {}', $.batch_id, States.JsonToString($.error))"
+      },
+      "Next": "BatchFailed"
+    },
+    "BatchFailed": {
+      "Type": "Fail",
+      "Error": "BatchProcessingFailed",
+      "Cause": "EMR Serverless job failed after retries. Check CloudWatch Logs /aws/emr-serverless/json-pipeline"
+    }
+  }
+}

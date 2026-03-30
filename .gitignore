@@ -1,0 +1,40 @@
+# Environments
+.env
+.venv
+env/
+venv/
+ENV/
+env.bak/
+venv.bak/
+
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# PySpark / EMR / Hadoop
+derby.log
+metastore_db/
+spark-warehouse/
+
+# Terraform
+.terraform/
+*.tfstate
+*.tfstate.backup
+.terraform.tfstate.lock.info
+
+# macOS
+.DS_Store
+
+# IDEs
+.vscode/
+.idea/
+
+# Custom data
+*.parquet
+*.json
+!streaming_json_pipeline/step_functions/*.json
+!streaming_json_pipeline/tests/**/*.json
+
+# Agentic / Brain
+.agents/__pycache__/

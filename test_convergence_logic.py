@@ -506,13 +506,17 @@ class TestPySparkPipeline:
 
     # TC-18  Full pipeline produces a convergence report for stable labels
     def test_tc18_full_pipeline_convergence(self, spark):
-        from convergence_logic import (prepare_data, assign_volume_intervals,
-                                        compute_mismatch_rate, compute_moving_average,
-                                        compute_residual, compute_moving_residual,
-                                        detect_convergence, build_convergence_report)
+        from convergence_logic import (
+            PipelineConfig, prepare_data, assign_volume_intervals,
+            compute_mismatch_rate, compute_statistics,
+            detect_convergence, build_convergence_report,
+        )
+        cfg = PipelineConfig(
+            input_path="", output_converged="",
+            output_not_converged="", output_full_detail="",
+        )
         # 10 intervals × 30 records, all consensus=1 → 0% mismatch → stable → converges
-        consensus_per_interval = [[1] * 30] * 10
-        rows = _build_raw_rows("param_a", "yes", consensus_per_interval)
+        rows = _build_raw_rows("param_a", "yes", [[1] * 30] * 10)
         schema = StructType([
             StructField("llm_paramtername", StringType()),
             StructField("llm_answer", StringType()),
@@ -522,14 +526,12 @@ class TestPySparkPipeline:
         ])
         df = spark.createDataFrame(rows, schema)
 
-        prepared = prepare_data(df)
-        with_intervals = assign_volume_intervals(prepared, 30)
-        mismatch = compute_mismatch_rate(with_intervals)
-        ma = compute_moving_average(mismatch, 5)
-        res = compute_residual(ma)
-        mr = compute_moving_residual(res, 2)
-        conv = detect_convergence(mr, 5, 1.0)
-        report = build_convergence_report(conv)
+        prepared    = prepare_data(df)
+        intervalled = assign_volume_intervals(prepared, cfg.volume_interval_size)
+        mismatch    = compute_mismatch_rate(intervalled, cfg)
+        stats       = compute_statistics(mismatch, cfg.ma_window, cfg.residual_window)
+        conv        = detect_convergence(stats, cfg.consecutive_threshold, cfg.convergence_threshold)
+        report      = build_convergence_report(conv, cfg.accuracy_threshold)
 
         rows_out = report.collect()
         assert len(rows_out) == 1
@@ -541,13 +543,17 @@ class TestPySparkPipeline:
 
     # TC-19  Never-converged pairs absent from convergence report
     def test_tc19_not_converged_absent_from_converged_report(self, spark):
-        from convergence_logic import (prepare_data, assign_volume_intervals,
-                                        compute_mismatch_rate, compute_moving_average,
-                                        compute_residual, compute_moving_residual,
-                                        detect_convergence, build_convergence_report)
+        from convergence_logic import (
+            PipelineConfig, prepare_data, assign_volume_intervals,
+            compute_mismatch_rate, compute_statistics,
+            detect_convergence, build_convergence_report,
+        )
+        cfg = PipelineConfig(
+            input_path="", output_converged="",
+            output_not_converged="", output_full_detail="",
+        )
         # Only 3 intervals → not enough for convergence
-        consensus_per_interval = [[1] * 30] * 3
-        rows = _build_raw_rows("param_b", "no", consensus_per_interval)
+        rows = _build_raw_rows("param_b", "no", [[1] * 30] * 3)
         schema = StructType([
             StructField("llm_paramtername", StringType()),
             StructField("llm_answer", StringType()),
@@ -557,29 +563,30 @@ class TestPySparkPipeline:
         ])
         df = spark.createDataFrame(rows, schema)
 
-        prepared = prepare_data(df)
-        with_intervals = assign_volume_intervals(prepared, 30)
-        mismatch = compute_mismatch_rate(with_intervals)
-        ma = compute_moving_average(mismatch, 5)
-        res = compute_residual(ma)
-        mr = compute_moving_residual(res, 2)
-        conv = detect_convergence(mr, 5, 1.0)
-        report = build_convergence_report(conv)
+        prepared    = prepare_data(df)
+        intervalled = assign_volume_intervals(prepared, cfg.volume_interval_size)
+        mismatch    = compute_mismatch_rate(intervalled, cfg)
+        stats       = compute_statistics(mismatch, cfg.ma_window, cfg.residual_window)
+        conv        = detect_convergence(stats, cfg.consecutive_threshold, cfg.convergence_threshold)
+        report      = build_convergence_report(conv, cfg.accuracy_threshold)
 
         assert report.count() == 0, "Short-history pair should not appear in converged report"
 
     # TC-20  Converged pairs absent from not-converged report
     def test_tc20_converged_absent_from_not_converged_report(self, spark):
-        from convergence_logic import (prepare_data, assign_volume_intervals,
-                                        compute_mismatch_rate, compute_moving_average,
-                                        compute_residual, compute_moving_residual,
-                                        detect_convergence, build_convergence_report,
-                                        build_not_converged_report)
+        from convergence_logic import (
+            PipelineConfig, prepare_data, assign_volume_intervals,
+            compute_mismatch_rate, compute_statistics,
+            detect_convergence, build_convergence_report, build_not_converged_report,
+        )
+        cfg = PipelineConfig(
+            input_path="", output_converged="",
+            output_not_converged="", output_full_detail="",
+        )
         # 10 stable intervals for param_a/yes → converges
         rows_conv = _build_raw_rows("param_a", "yes", [[1] * 30] * 10)
         # 3 intervals for param_b/no → does not converge
-        rows_not = _build_raw_rows("param_b", "no", [[0] * 30] * 3)
-        all_rows = rows_conv + rows_not
+        rows_not  = _build_raw_rows("param_b", "no",  [[0] * 30] * 3)
 
         schema = StructType([
             StructField("llm_paramtername", StringType()),
@@ -588,27 +595,22 @@ class TestPySparkPipeline:
             StructField("approximatecreationdatetime", TimestampType()),
             StructField("caseelementid", StringType()),
         ])
-        df = spark.createDataFrame(all_rows, schema)
+        df = spark.createDataFrame(rows_conv + rows_not, schema)
 
-        prepared = prepare_data(df)
-        with_intervals = assign_volume_intervals(prepared, 30)
-        mismatch = compute_mismatch_rate(with_intervals)
-        ma = compute_moving_average(mismatch, 5)
-        res = compute_residual(ma)
-        mr = compute_moving_residual(res, 2)
-        conv = detect_convergence(mr, 5, 1.0)
+        prepared    = prepare_data(df)
+        intervalled = assign_volume_intervals(prepared, cfg.volume_interval_size)
+        mismatch    = compute_mismatch_rate(intervalled, cfg)
+        stats       = compute_statistics(mismatch, cfg.ma_window, cfg.residual_window)
+        conv        = detect_convergence(stats, cfg.consecutive_threshold, cfg.convergence_threshold)
 
-        conv_report = build_convergence_report(conv)
+        conv_report     = build_convergence_report(conv, cfg.accuracy_threshold)
         not_conv_report = build_not_converged_report(conv)
 
-        conv_pairs = {(r.parameter, r.label) for r in conv_report.collect()}
+        conv_pairs     = {(r.parameter, r.label) for r in conv_report.collect()}
         not_conv_pairs = {(r.parameter, r.label) for r in not_conv_report.collect()}
 
-        # No overlap between the two reports
         overlap = conv_pairs & not_conv_pairs
         assert len(overlap) == 0, (
             f"Pairs found in both reports (must be exclusive): {overlap}")
-        # param_a/yes is converged
-        assert ("param_a", "yes") in conv_pairs
-        # param_b/no is not converged
-        assert ("param_b", "no") in not_conv_pairs
+        assert ("param_a", "yes") in conv_pairs,     "param_a/yes must be converged"
+        assert ("param_b", "no")  in not_conv_pairs, "param_b/no must be not-converged"

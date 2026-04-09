@@ -8,10 +8,18 @@ of converged parameter-label pairs.
 Convergence Algorithm (from promptConvergenceCriterion.md):
   1. Volume Interval  = 30 records per (parameter, label), sorted by creation date
   2. Mismatch Rate    = proportion of non-consensus records in each interval
+                        expressed as a PERCENTAGE (0–100) so that the
+                        convergence threshold of 1 means "< 1 percentage point"
   3. Moving Average   = 5-interval rolling mean of mismatch rate
   4. Residual         = MA_t - MA_{t-1}
   5. Moving Residual  = 2-interval rolling mean of residual
-  6. Converged        = moving residual < 1 for 5 consecutive intervals
+  6. Converged        = |moving residual| < 1 for 5 consecutive intervals
+
+NOTE — scale convention:
+  All mismatch rates, moving averages, residuals, and moving residuals are
+  expressed in **percentage points** (e.g. 28.7, not 0.287).  The convergence
+  threshold of 1 therefore means "the prompt's moving average shifted by less
+  than 1 percentage point", which is the intended interpretation of the spec.
 """
 
 from pyspark.sql import SparkSession, Window
@@ -43,18 +51,24 @@ def load_data(spark, input_path):
 def prepare_data(df):
     """
     Select relevant columns, cast types, and filter out rows where
-    the label (llm_answer) is null or missing.
+    the label (llm_answer) is null or a known missing-value sentinel.
+
+    Changes vs. original:
+    - llm_answer is lower-cased so "False"/"false"/"FALSE" map to the same label.
+    - caseelementid is kept as a tie-breaker for deterministic interval ordering
+      when multiple records share the same creation timestamp (~8.8 rows per
+      unique timestamp in the sample data).
     """
     df = df.select(
         F.col("llm_paramtername").alias("parameter"),
-        F.col("llm_answer").alias("label"),
+        F.lower(F.col("llm_answer")).alias("label"),
         F.col("consensus").cast(IntegerType()).alias("consensus"),
         F.col("approximatecreationdatetime").cast("timestamp").alias("created_at"),
-        F.col("etl_run_date").alias("etl_run_date"),
+        F.col("caseelementid").alias("case_element_id"),
     ).filter(
         (F.col("parameter").isNotNull())
         & (F.col("label").isNotNull())
-        & (~F.col("label").isin("STRING_VALUE_MISSING", "llm_value_missing"))
+        & (~F.col("label").isin("string_value_missing", "llm_value_missing"))
     )
     return df
 
@@ -64,9 +78,12 @@ def assign_volume_intervals(df, interval_size=30):
     Assign each record to a volume interval of `interval_size` records
     within each (parameter, label) group, ordered by created_at.
     Interval numbering starts at 1.
+
+    Secondary sort on case_element_id ensures deterministic ordering when
+    multiple records share the same creation timestamp.
     """
     row_window = Window.partitionBy("parameter", "label") \
-                       .orderBy("created_at")
+                       .orderBy("created_at", "case_element_id")
 
     df = df.withColumn("row_num", F.row_number().over(row_window))
     df = df.withColumn(
@@ -79,12 +96,18 @@ def assign_volume_intervals(df, interval_size=30):
 def compute_mismatch_rate(df):
     """
     Compute the mismatch rate per (parameter, label, interval_id).
-    mismatch = 1 - consensus  (consensus=1 means match, 0 means mismatch)
-    mismatch_rate = avg(mismatch) per interval
-    Also capture the interval date range for reporting.
+
+    mismatch = 1 - consensus  (consensus=1 → match, 0 → mismatch)
+    mismatch_rate = avg(mismatch) * 100   → expressed in PERCENTAGE POINTS
+
+    Expressing the rate as a percentage (0–100) is essential for the
+    convergence threshold: the spec's "moving residual < 1" means
+    "< 1 percentage point change", which is only meaningful at this scale.
+    If the rate were kept as a proportion [0,1] the residual would always
+    be < 1 and every label would appear converged almost immediately.
     """
     interval_df = df.groupBy("parameter", "label", "interval_id").agg(
-        F.avg(F.lit(1) - F.col("consensus")).alias("mismatch_rate"),
+        (F.avg(F.lit(1) - F.col("consensus")) * F.lit(100.0)).alias("mismatch_rate"),
         F.count("*").alias("interval_volume"),
         F.min("created_at").alias("interval_start"),
         F.max("created_at").alias("interval_end"),
@@ -96,6 +119,10 @@ def compute_moving_average(df, window_size=5):
     """
     Step 1: Compute the moving average of mismatch rate over the last
     `window_size` (5) intervals for each (parameter, label).
+
+    ma_window_count < window_size indicates a warm-up interval (fewer than
+    5 prior intervals available); these partial windows are included in the
+    calculation but flagged for transparency.
     """
     ma_window = Window.partitionBy("parameter", "label") \
                       .orderBy("interval_id") \
@@ -105,8 +132,6 @@ def compute_moving_average(df, window_size=5):
         "ma_mismatch_rate",
         F.avg("mismatch_rate").over(ma_window),
     )
-    # Count how many intervals are available in the window so we can
-    # flag intervals that don't yet have a full 5-interval window.
     df = df.withColumn(
         "ma_window_count",
         F.count("mismatch_rate").over(ma_window),
@@ -150,30 +175,39 @@ def compute_moving_residual(df, window_size=2):
     return df
 
 
-def detect_convergence(df, consecutive_required=5):
+def detect_convergence(df, consecutive_required=5, threshold=1.0):
     """
-    Step 4: A label is converged when the absolute value of the moving
-    residual is < 1 (percentage point) for `consecutive_required` (5)
+    Step 4: A label is converged when |moving_residual| < `threshold`
+    (default 1.0 percentage point) for `consecutive_required` (5)
     consecutive intervals.
 
-    Returns a DataFrame with a boolean `is_converged` flag per interval
-    and the convergence date (interval_end of the interval where
-    convergence was first detected).
+    The absolute value is used because convergence means *stability* —
+    both improving (negative residual) and worsening (positive residual)
+    trends that exceed 1 pp indicate the prompt has not yet stabilised.
+
+    Implementation uses a "streak-breaker" cumulative sum to count
+    consecutive below-threshold intervals without non-SQL self-joins:
+      1. streak_breaker  – running count of threshold-violation events;
+                           increments every time below_threshold = 0.
+      2. consecutive_below – cumulative sum of below_threshold within
+                             each (parameter, label, streak_breaker) group.
+      3. is_converged    – True when consecutive_below >= consecutive_required.
+
+    Window frame is declared explicitly (unboundedPreceding → currentRow)
+    to avoid relying on Spark's default RANGE frame.
     """
-    # Flag each interval where |moving_residual| < 1
     df = df.withColumn(
         "below_threshold",
         F.when(
             (F.col("moving_residual").isNotNull())
-            & (F.abs(F.col("moving_residual")) < 1),
+            & (F.abs(F.col("moving_residual")) < F.lit(threshold)),
             F.lit(1),
         ).otherwise(F.lit(0)),
     )
 
-    # Count consecutive below-threshold intervals using a running sum
-    # technique: create a group-breaker whenever below_threshold == 0.
     order_window = Window.partitionBy("parameter", "label") \
-                         .orderBy("interval_id")
+                         .orderBy("interval_id") \
+                         .rowsBetween(Window.unboundedPreceding, Window.currentRow)
 
     df = df.withColumn(
         "streak_breaker",
@@ -183,14 +217,14 @@ def detect_convergence(df, consecutive_required=5):
     )
 
     streak_window = Window.partitionBy("parameter", "label", "streak_breaker") \
-                          .orderBy("interval_id")
+                          .orderBy("interval_id") \
+                          .rowsBetween(Window.unboundedPreceding, Window.currentRow)
 
     df = df.withColumn(
         "consecutive_below",
         F.sum("below_threshold").over(streak_window),
     )
 
-    # Mark converged when consecutive count reaches the threshold
     df = df.withColumn(
         "is_converged",
         F.col("consecutive_below") >= consecutive_required,
@@ -204,12 +238,14 @@ def build_convergence_report(df):
     Build the final convergence report:
     - For each (parameter, label), find the first interval where
       convergence was detected.
-    - Compute the overall accuracy (1 - mismatch_rate at convergence).
+    - Compute the overall accuracy (100 - mismatch_rate_pct at convergence).
     - Determine the recommended action based on the 98% accuracy threshold.
+
+    NOTE: mismatch_rate is in percentage points (0–100), so accuracy is
+    computed as (100 - mismatch_rate), not (1 - mismatch_rate) * 100.
     """
     converged_df = df.filter(F.col("is_converged"))
 
-    # First convergence point per (parameter, label)
     first_convergence_window = Window.partitionBy("parameter", "label") \
                                      .orderBy("interval_id")
 
@@ -220,7 +256,7 @@ def build_convergence_report(df):
 
     converged_df = converged_df.withColumn(
         "accuracy_at_convergence",
-        F.round((1 - F.col("mismatch_rate")) * 100, 2),
+        F.round(F.lit(100.0) - F.col("mismatch_rate"), 2),
     )
 
     converged_df = converged_df.withColumn(
@@ -253,10 +289,21 @@ def build_convergence_report(df):
 
 def build_not_converged_report(df):
     """
-    Build a summary of (parameter, label) pairs that have NOT converged.
+    Build a summary of (parameter, label) pairs that have NEVER converged.
     Shows the latest interval stats for monitoring purposes.
+
+    Uses a left-anti-join against ever-converged pairs to ensure labels
+    that previously converged but later broke their streak do not appear
+    in both reports simultaneously.
+
+    NOTE: mismatch_rate is in percentage points (0–100).
     """
-    # Get the max interval per (parameter, label)
+    # Pairs that reached convergence at any interval
+    ever_converged = df.filter(F.col("is_converged")) \
+                       .select("parameter", "label") \
+                       .distinct()
+
+    # Latest interval per (parameter, label)
     max_interval_window = Window.partitionBy("parameter", "label") \
                                 .orderBy(F.col("interval_id").desc())
 
@@ -264,15 +311,15 @@ def build_not_converged_report(df):
         "rank", F.row_number().over(max_interval_window)
     ).filter(F.col("rank") == 1).drop("rank")
 
-    # Filter to only those that never converged
-    never_converged = latest.filter(~F.col("is_converged"))
+    # Keep only pairs that NEVER converged
+    never_converged = latest.join(ever_converged, ["parameter", "label"], "left_anti")
 
     report = never_converged.select(
         "parameter",
         "label",
         F.to_date("interval_end").alias("latest_interval_date"),
         F.round("mismatch_rate", 4).alias("latest_mismatch_rate"),
-        F.round((1 - F.col("mismatch_rate")) * 100, 2).alias("latest_accuracy"),
+        F.round(F.lit(100.0) - F.col("mismatch_rate"), 2).alias("latest_accuracy"),
         F.round("moving_residual", 4).alias("latest_moving_residual"),
         "interval_id",
         F.lit("Continue monitoring").alias("status"),
@@ -306,9 +353,10 @@ def main():
     OUTPUT_FULL_DETAIL = "output/convergence_full_detail"
 
     VOLUME_INTERVAL_SIZE = 30   # records per interval
-    MA_WINDOW = 5               # moving average window
-    RESIDUAL_WINDOW = 2         # moving residual window
+    MA_WINDOW = 5               # moving average window (intervals)
+    RESIDUAL_WINDOW = 2         # moving residual window (intervals)
     CONSECUTIVE_THRESHOLD = 5   # consecutive intervals below threshold
+    CONVERGENCE_THRESHOLD = 1.0 # percentage points
 
     # ── Pipeline ─────────────────────────────────────────────────────
     spark = create_spark_session()
@@ -320,7 +368,7 @@ def main():
     # Assign volume intervals
     interval_df = assign_volume_intervals(prepared_df, VOLUME_INTERVAL_SIZE)
 
-    # Compute mismatch rate per interval
+    # Compute mismatch rate per interval (percentage points, 0–100)
     mismatch_df = compute_mismatch_rate(interval_df)
 
     # Step 1: Moving average
@@ -333,7 +381,7 @@ def main():
     mr_df = compute_moving_residual(residual_df, RESIDUAL_WINDOW)
 
     # Step 4: Convergence detection
-    convergence_df = detect_convergence(mr_df, CONSECUTIVE_THRESHOLD)
+    convergence_df = detect_convergence(mr_df, CONSECUTIVE_THRESHOLD, CONVERGENCE_THRESHOLD)
 
     # Cache for reuse across reports
     convergence_df.cache()
@@ -357,6 +405,7 @@ def main():
         F.round("ma_mismatch_rate", 4).alias("ma_mismatch_rate"),
         F.round("residual", 4).alias("residual"),
         F.round("moving_residual", 4).alias("moving_residual"),
+        "ma_window_count",
         "below_threshold",
         "consecutive_below",
         "is_converged",
@@ -373,8 +422,9 @@ def main():
     print(f"Total (parameter, label) pairs analyzed : {total_pairs}")
     print(f"Converged                               : {converged_count}")
     print(f"Not yet converged                       : {total_pairs - converged_count}")
-    print(f"Volume interval size                    : {VOLUME_INTERVAL_SIZE}")
-    print(f"Convergence threshold                   : moving residual < 1 for {CONSECUTIVE_THRESHOLD} consecutive intervals")
+    print(f"Volume interval size                    : {VOLUME_INTERVAL_SIZE} records")
+    print(f"Convergence threshold                   : |moving residual| < {CONVERGENCE_THRESHOLD} pp "
+          f"for {CONSECUTIVE_THRESHOLD} consecutive intervals")
     print("=" * 60)
 
     if converged_count > 0:

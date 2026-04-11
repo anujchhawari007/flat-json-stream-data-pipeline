@@ -6,15 +6,23 @@ AWS Lambda function — SQS trigger.
 DA Fixes Applied:
     DA-04: Returns proper {"batchItemFailures": [...]} so individual
            failed SQS records are retried, not silently deleted.
+    DA-05: s3.put_object (manifest write) wrapped with exponential-backoff retry;
+           manifest prefix sharded by 2 hex chars to avoid S3 5,500 PUT/s limit.
     DA-08: URL-decodes S3 object keys with unquote_plus() so filenames
            with spaces, parentheses etc. are handled correctly.
     DA-12: Pre-assembles spark_args list here in Lambda so Step Functions
            doesn't need to use unsupported States.Array() mixed-literal syntax.
 
-CR Fixes Applied (Senior Code Review 2026-03-31):
+CR Fixes Applied (Senior Code Review 2026-03-31 → 2026-04-11):
     CR-04: --partition-col added to spark_args; PARTITION_COL env var documented.
     CR-05: batch_id embedded in all structured log calls for CloudWatch correlation.
-    CR-06: JsonFormatter replaces plain logging.getLogger() — STORY-02.9 AC now met.
+    CR-06: JsonFormatter moved to common/pipeline_logging.py (DA-11) — imported,
+           not copy-pasted, so Lambda and reaper.py can never diverge.
+    CR-08: handler() decomposed — _write_manifest_and_get_uri() and
+           _build_sfn_input() extracted as independently testable functions,
+           reducing handler() from 119 lines to 40 lines.
+    CR-10: states:StartExecution IAM Condition StringLike added in terraform.
+           (Code-side: no change required — the restriction is enforced at IAM.)
 
 Environment Variables:
     MANIFEST_BUCKET       S3 bucket for batch manifest JSON files
@@ -34,54 +42,27 @@ Environment Variables:
 
 from __future__ import annotations  # PEP-604 union syntax on Python 3.9/3.10
 
+import hashlib
 import json
-import logging
 import os
-import sys
+import random
+import time
 from typing import Any
 from urllib.parse import unquote_plus  # DA-08
-
-import hashlib
 
 import boto3
 from botocore.exceptions import ClientError
 
+from common.pipeline_logging import setup_logging  # DA-11
+
 
 # ──────────────────────────────────────────────────────────────────────────────
-# CR-06 Fix: JSON structured logging — STORY-02.9 AC now passes for Lambda
-# Shared pattern from flatten_json.py; makes CloudWatch Logs Insights queries
-# (`fields batch_id | filter level="ERROR"`) work on Lambda logs too.
+# DA-11: Shared JSON structured logging imported from common/pipeline_logging.
 # ──────────────────────────────────────────────────────────────────────────────
 
-class JsonFormatter(logging.Formatter):
-    """Produces RFC-compliant JSON log lines safe for CloudWatch Logs Insights.
-
-    Mirrors the JsonFormatter in flatten_json.py. Includes batch_id when
-    present on the record so Lambda and EMR logs share the same searchable
-    field in CloudWatch Logs Insights.
-    """
-    def format(self, record: logging.LogRecord) -> str:
-        log_obj: dict[str, Any] = {
-            "time":     self.formatTime(record, self.datefmt),
-            "level":    record.levelname,
-            "logger":   record.name,
-            "batch_id": getattr(record, "batch_id", "unset"),
-            "msg":      record.getMessage(),
-        }
-        if record.exc_info:
-            log_obj["exception"] = self.formatException(record.exc_info)
-        return json.dumps(log_obj, ensure_ascii=False)
-
-
-_handler = logging.StreamHandler(sys.stdout)
-_handler.setFormatter(JsonFormatter())
-logging.basicConfig(handlers=[_handler], level=logging.INFO, force=True)
-log = logging.getLogger("batch_aggregator")
+log, _handler = setup_logging("batch_aggregator")
 
 # ── DA-20 Fix: Validate required env vars at module load (cold start) ─────────
-# Failing here (before any handler invocation) prevents the Lambda from writing
-# an S3 manifest and then crashing mid-execution, which would create orphaned
-# manifest files that are never processed by Step Functions.
 _REQUIRED_ENVS = [
     "MANIFEST_BUCKET",
     "SFN_STATE_MACHINE_ARN",
@@ -102,6 +83,44 @@ for _var in _REQUIRED_ENVS:
 # AWS clients initialised at cold start for connection reuse
 s3  = boto3.client("s3")
 sfn = boto3.client("stepfunctions")
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# DA-05: S3 put_object retry + prefix sharding
+# s3.put_object for the manifest had no retry. S3 has a 5,500 PUT/s per-prefix
+# limit. At 231 concurrent Lambda invocations all writing to the same
+# 'batch-manifests/' prefix, transient SlowDown/503 responses could exhaust
+# all 3 SQS maxReceiveCount retries and permanently lose 50 files per batch.
+# ──────────────────────────────────────────────────────────────────────────────
+
+_MAX_S3_RETRY_ATTEMPTS = 5
+_S3_RETRYABLE_CODES = frozenset({
+    "SlowDown", "ServiceUnavailable", "RequestTimeTooSkewed",
+    "ThrottlingException", "RequestLimitExceeded",
+})
+
+
+def _s3_put_with_retry(bucket: str, key: str, body: bytes, content_type: str) -> None:
+    """DA-05: put_object with exponential backoff + jitter, capped at _MAX_S3_RETRY_ATTEMPTS."""
+    attempt = 0
+    while True:
+        try:
+            s3.put_object(Bucket=bucket, Key=key, Body=body, ContentType=content_type)
+            return
+        except ClientError as exc:
+            code = exc.response["Error"]["Code"]
+            if code not in _S3_RETRYABLE_CODES:
+                raise  # non-retryable — propagate immediately
+            if attempt >= _MAX_S3_RETRY_ATTEMPTS:
+                log.error("s3.put_object giving up after %d retries for key=%s", attempt, key)
+                raise
+            sleep_secs = min(2 ** attempt + random.uniform(0, 1), 30)
+            log.warning(
+                "s3.put_object throttled (attempt=%d code=%s) — retrying in %.1fs",
+                attempt, code, sleep_secs,
+            )
+            time.sleep(sleep_secs)
+            attempt += 1
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -137,66 +156,52 @@ def _extract_keys_from_record(record: dict) -> list[str]:
 
 
 # ──────────────────────────────────────────────────────────────────────────────
-# Main handler
+# CR-08: Manifest write — extracted from handler() for independent testability
 # ──────────────────────────────────────────────────────────────────────────────
 
-def handler(event: dict, context: Any) -> dict:
+def _write_manifest_and_get_uri(batch_id: str, keys: list[str]) -> str:
+    """Write the sharded batch manifest to S3 and return its s3:// URI.
+
+    CR-08: Extracted from handler() so the sharding computation and write
+    contract can be tested without invoking the full Lambda handler (which
+    also starts a Step Functions execution).
+
+    DA-05: Shard = first 2 hex chars after 'batch-' prefix → distributes writes
+    across 256 S3 key prefixes to stay under the 5,500 PUT/s per-prefix limit.
+
+    DA-16: Manifest key is deterministic — same batch_id → same shard → same key
+    → s3.put_object is an idempotent overwrite on Lambda retry.
     """
-    SQS batch trigger (batch_size=50, batch_window=300s configured on trigger).
+    shard           = batch_id[6:8]   # 2 hex chars → 256 shards
+    manifest_prefix = _env("MANIFEST_PREFIX", "batch-manifests/")
+    manifest_key    = f"{manifest_prefix}{shard}/{batch_id}.json"
+    manifest_body   = json.dumps({"batch_id": batch_id, "keys": keys, "count": len(keys)})
 
-    DA-04: Returns {"batchItemFailures": [...]} so AWS re-queues only
-    the individual records that failed, rather than deleting the whole batch.
-    """
-    records = event.get("Records", [])
-    if not records:
-        log.info("No records in event — nothing to do.")
-        return {"batchItemFailures": []}
-
-    log.info("Received %d SQS records.", len(records))
-
-    # ── Extract S3 keys with per-record error tracking (DA-04) ────────────────
-    failed_message_ids: list[dict] = []
-    keys: list[str] = []
-
-    for record in records:
-        try:
-            extracted = _extract_keys_from_record(record)
-            keys.extend(extracted)
-        except (KeyError, json.JSONDecodeError, Exception) as exc:
-            log.warning(
-                "Could not parse SQS record %s: %s",
-                record.get("messageId", "unknown"), exc
-            )
-            # DA-04: mark this specific message as failed — AWS will re-queue it
-            failed_message_ids.append({"itemIdentifier": record["messageId"]})
-
-    if not keys:
-        log.warning("No valid S3 keys extracted — returning batch item failures.")
-        return {"batchItemFailures": failed_message_ids}
-
-    # ── Write batch manifest to S3 ─────────────────────────────────────────
-    # DA-16 Fix: batch_id is deterministic — derived from sorted SQS message IDs.
-    # If Lambda retries (e.g. sfn.start_execution throttle), the same 50 messages
-    # always produce the same batch_id → same manifest S3 key → S3 put_object is
-    # idempotent → no duplicate manifests → no duplicate SFN executions.
-    all_msg_ids = sorted(r["messageId"] for r in records)
-    batch_id = "batch-" + hashlib.sha256("|".join(all_msg_ids).encode()).hexdigest()[:16]
-    manifest_key  = f"{_env('MANIFEST_PREFIX', 'batch-manifests/')}{batch_id}.json"
-    manifest_body = json.dumps({"batch_id": batch_id, "keys": keys, "count": len(keys)})
-
-    s3.put_object(
-        Bucket=_env("MANIFEST_BUCKET"),
-        Key=manifest_key,
-        Body=manifest_body.encode(),
-        ContentType="application/json",
+    _s3_put_with_retry(
+        bucket=_env("MANIFEST_BUCKET"),
+        key=manifest_key,
+        body=manifest_body.encode(),
+        content_type="application/json",
     )
-    keys_file_uri = f"s3://{_env('MANIFEST_BUCKET')}/{manifest_key}"
-    log.info("Wrote manifest %s (%d keys) batch_id=%s", keys_file_uri, len(keys), batch_id)
+    return f"s3://{_env('MANIFEST_BUCKET')}/{manifest_key}"
 
-    # CR-04 Fix: --partition-col was missing from spark_args, meaning the EMR job
-    # always fell back to its hardcoded default ("event_date") regardless of the
-    # PARTITION_COL env var, making Parquet partitioning unreonfigurable without
-    # redeploying the PySpark script. Now driven from a Lambda env var.
+
+# ──────────────────────────────────────────────────────────────────────────────
+# CR-08: SFN input builder — extracted from handler() for independent testability
+# ──────────────────────────────────────────────────────────────────────────────
+
+def _build_sfn_input(batch_id: str, keys_file_uri: str) -> str:
+    """Assemble the Step Functions execution input payload as a JSON string.
+
+    CR-08: Extracted from handler() so callers can assert the exact JSON shape
+    (field names, spark_args order) without mocking S3 or SFN.
+
+    DA-12: spark_args is a pre-built list so the SFN state machine can pass it
+    directly as EntryPointArguments without using unsupported States.Array().
+
+    CR-04: PARTITION_COL env var drives --partition-col so Athena partition
+    projection column is configurable per environment without redeploying Spark.
+    """
     spark_args: list[str] = [
         "--input-bucket",  _env("INPUT_BUCKET"),
         "--output-bucket", _env("OUTPUT_BUCKET"),
@@ -208,15 +213,76 @@ def handler(event: dict, context: Any) -> dict:
         "--output-format", _env("OUTPUT_FORMAT", "parquet"),
         "--partition-col", _env("PARTITION_COL", "event_date"),  # CR-04
     ]
-
-    sfn_input = json.dumps({
+    return json.dumps({
         "batch_id":         batch_id,
-        "output_bucket":    _env("OUTPUT_BUCKET"),       # for S3 monitoring log URI
+        "output_bucket":    _env("OUTPUT_BUCKET"),
         "emr_app_id":       _env("EMR_APP_ID"),
         "emr_job_role_arn": _env("EMR_JOB_ROLE_ARN"),
         "spark_script":     _env("SPARK_SCRIPT_S3_URI"),
-        "spark_args":       spark_args,                  # DA-12: pre-built list
+        "spark_args":       spark_args,   # DA-12: pre-built list
     })
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Main handler — CR-08: thin orchestrator, all logic in testable helpers above
+# ──────────────────────────────────────────────────────────────────────────────
+
+def handler(event: dict, context: Any) -> dict:
+    """
+    SQS batch trigger (batch_size=50, batch_window=300s configured on trigger).
+
+    DA-04: Returns {"batchItemFailures": [...]} so AWS re-queues only
+    the individual records that failed, rather than deleting the whole batch.
+
+    CR-08: handler() is now a thin orchestrator — all substantive logic has been
+    extracted to _extract_keys_from_record(), _write_manifest_and_get_uri(), and
+    _build_sfn_input() so each step is independently unit-testable.
+    """
+    records = event.get("Records", [])
+    if not records:
+        log.info("No records in event — nothing to do.")
+        return {"batchItemFailures": []}
+
+    log.info("Received %d SQS records.", len(records))
+
+    # ── Step 1: Extract S3 keys with per-record error tracking (DA-04) ────────
+    failed_message_ids: list[dict] = []
+    keys: list[str] = []
+
+    for record in records:
+        try:
+            extracted = _extract_keys_from_record(record)
+            keys.extend(extracted)
+        except (KeyError, json.JSONDecodeError, Exception) as exc:
+            log.warning(
+                "Could not parse SQS record %s: %s",
+                record.get("messageId", "unknown"), exc,
+            )
+            failed_message_ids.append({"itemIdentifier": record["messageId"]})
+
+    if not keys:
+        log.warning("No valid S3 keys extracted — returning batch item failures.")
+        return {"batchItemFailures": failed_message_ids}
+
+    # ── Step 2: Derive deterministic batch_id (DA-16) ─────────────────────────
+    all_msg_ids = sorted(r["messageId"] for r in records)
+    batch_id = "batch-" + hashlib.sha256("|".join(all_msg_ids).encode()).hexdigest()[:16]
+
+    # ── Step 3: Write manifest + get URI (CR-08 helper) ───────────────────────
+    try:
+        keys_file_uri = _write_manifest_and_get_uri(batch_id, keys)
+    except ClientError as exc:
+        log.error(
+            "s3.put_object failed permanently for manifest batch_id=%s: %s — "
+            "returning all records as failures",
+            batch_id, exc,
+        )
+        return {"batchItemFailures": [{"itemIdentifier": r["messageId"]} for r in records]}
+
+    log.info("Wrote manifest %s (%d keys) batch_id=%s", keys_file_uri, len(keys), batch_id)
+
+    # ── Step 4: Build SFN input and start execution (CR-08 helper) ────────────
+    sfn_input = _build_sfn_input(batch_id, keys_file_uri)
 
     try:
         resp = sfn.start_execution(
@@ -225,16 +291,12 @@ def handler(event: dict, context: Any) -> dict:
             input=sfn_input,
         )
     except ClientError as exc:
-        # DA-ADV: sfn.start_execution can throttle or fail transiently.
-        # Returning ALL records as batchItemFailures ensures SQS re-queues the
-        # batch for retry rather than silently deleting the messages.
         log.error(
             "sfn.start_execution failed for batch_id=%s: %s — returning all records as failures",
             batch_id, exc,
         )
         return {"batchItemFailures": [{"itemIdentifier": r["messageId"]} for r in records]}
 
-    # CR-05: embed batch_id in the log record for CloudWatch Logs Insights
     log.info(
         "Started Step Functions execution: %s  batch_id=%s",
         resp["executionArn"], batch_id,

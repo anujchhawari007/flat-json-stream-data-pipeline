@@ -32,9 +32,10 @@
       "Retry": [
         {
           "ErrorEquals": ["States.TaskFailed", "EMR.AmazonEMRServerlessException"],
-          "IntervalSeconds": 30,
-          "MaxAttempts": 2,
-          "BackoffRate": 2.0
+          "IntervalSeconds": 60,
+          "MaxAttempts": 5,
+          "BackoffRate": 2.0,
+          "JitterStrategy": "FULL"
         }
       ],
       "Catch": [

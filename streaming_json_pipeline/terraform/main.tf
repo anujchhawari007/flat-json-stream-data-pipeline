@@ -16,9 +16,11 @@ terraform {
     }
   }
   backend "s3" {
-    # Configure with -backend-config or environment variables
-    key    = "json-pipeline/terraform.tfstate"
-    region = "us-east-1"
+    # DA-03: bucket, region, and dynamodb_table are intentionally omitted here
+    # so that different environments (regions) cannot share a state file by accident.
+    # Run: terraform init -backend-config=../envs/<environment>-<region>.hcl
+    # See envs/ directory for per-environment partial backend configs.
+    key = "json-pipeline/terraform.tfstate"
   }
 }
 
@@ -45,6 +47,28 @@ variable "batch_size"         { default = 50; type = number }
 variable "batch_window_secs"  { default = 300; type = number }  # 5 minutes
 variable "alert_email"        { description = "Email address for pipeline failure alerts" }
 variable "spark_script_key"   { default = "scripts/flatten_json.py" }
+
+# DA-02: Parameterise DynamoDB billing mode so staging/dev can use PAY_PER_REQUEST
+# (avoids ~$170K+/year minimum cost from a hardcoded 15,000 WCU floor).
+# Set dynamo_billing_mode=PROVISIONED for prod and PAY_PER_REQUEST for lower environments.
+variable "dynamo_billing_mode" {
+  default     = "PAY_PER_REQUEST"
+  description = "PROVISIONED for prod; PAY_PER_REQUEST for dev/staging to avoid minimum capacity cost"
+  validation {
+    condition     = contains(["PROVISIONED", "PAY_PER_REQUEST"], var.dynamo_billing_mode)
+    error_message = "Must be PROVISIONED or PAY_PER_REQUEST."
+  }
+}
+variable "dynamo_min_capacity" {
+  default     = 15000
+  type        = number
+  description = "Minimum RCU/WCU when billing_mode=PROVISIONED (ignored for PAY_PER_REQUEST)"
+}
+variable "dynamo_max_capacity" {
+  default     = 80000
+  type        = number
+  description = "Maximum RCU/WCU for auto-scaling when billing_mode=PROVISIONED"
+}
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Data sources
@@ -181,17 +205,45 @@ resource "aws_s3_bucket_notification" "input" {
 
 resource "aws_dynamodb_table" "idempotency" {
   name         = "json-pipeline-idempotency-${var.environment}"
-  billing_mode = "PROVISIONED"
+  billing_mode = var.dynamo_billing_mode
   hash_key     = "file_hash"
 
-  # Pre-warmed at 15,000 to absorb cold-start spikes immediately;
-  # auto-scaling handles sustained growth up to 80,000.
-  read_capacity  = 15000
-  write_capacity = 15000
+  # DA-02: read_capacity / write_capacity are only set for PROVISIONED mode.
+  # null is a valid Terraform value for PAY_PER_REQUEST and is ignored by AWS.
+  read_capacity  = var.dynamo_billing_mode == "PROVISIONED" ? var.dynamo_min_capacity : null
+  write_capacity = var.dynamo_billing_mode == "PROVISIONED" ? var.dynamo_min_capacity : null
 
   attribute {
     name = "file_hash"
     type = "S"
+  }
+
+  # CR-05: GSI attributes needed for the status-claimed_at-index.
+  # Declaring them here is required by Terraform even if the attribute is
+  # also used as a filter in the reaper — Terraform validates that every
+  # GSI key attribute has a corresponding top-level attribute declaration.
+  attribute {
+    name = "status"
+    type = "S"
+  }
+
+  attribute {
+    name = "claimed_at"
+    type = "S"
+  }
+
+  # CR-05: Sparse GSI used by the reaper Lambda to Query stale PROCESSING items
+  # instead of performing a full-table Scan. At 7B items (1B files/day × 7-day TTL),
+  # a full Scan would take ~30 hours and consistently breach the 5-min Lambda timeout.
+  # A GSI Query on (status=PROCESSING, claimed_at < cutoff) finishes in seconds
+  # because only the small fraction of PROCESSING items is indexed.
+  global_secondary_index {
+    name               = "status-claimed_at-index"
+    hash_key           = "status"
+    range_key          = "claimed_at"
+    projection_type    = "INCLUDE"
+    non_key_attributes = ["file_hash", "s3_uri", "batch_id"]
+    # read_capacity / write_capacity inherit billing mode from parent table
   }
 
   ttl {
@@ -207,54 +259,58 @@ resource "aws_dynamodb_table" "idempotency" {
   }
 }
 
-# Application Auto Scaling for DynamoDB write capacity
+# DA-02: Auto-scaling resources only apply in PROVISIONED mode.
 resource "aws_appautoscaling_target" "dynamo_write" {
-  max_capacity       = 80000
-  min_capacity       = 15000
+  count              = var.dynamo_billing_mode == "PROVISIONED" ? 1 : 0
+  max_capacity       = var.dynamo_max_capacity
+  min_capacity       = var.dynamo_min_capacity
   resource_id        = "table/${aws_dynamodb_table.idempotency.name}"
   scalable_dimension = "dynamodb:table:WriteCapacityUnits"
   service_namespace  = "dynamodb"
 }
 
 resource "aws_appautoscaling_policy" "dynamo_write" {
+  count              = var.dynamo_billing_mode == "PROVISIONED" ? 1 : 0
   name               = "json-pipeline-dynamo-write-scaling-${var.environment}"
   policy_type        = "TargetTrackingScaling"
-  resource_id        = aws_appautoscaling_target.dynamo_write.resource_id
-  scalable_dimension = aws_appautoscaling_target.dynamo_write.scalable_dimension
-  service_namespace  = aws_appautoscaling_target.dynamo_write.service_namespace
+  resource_id        = aws_appautoscaling_target.dynamo_write[0].resource_id
+  scalable_dimension = aws_appautoscaling_target.dynamo_write[0].scalable_dimension
+  service_namespace  = aws_appautoscaling_target.dynamo_write[0].service_namespace
 
   target_tracking_scaling_policy_configuration {
     predefined_metric_specification {
       predefined_metric_type = "DynamoDBWriteCapacityUtilization"
     }
-    target_value       = 70.0  # scale out when at 70% utilisation
-    scale_in_cooldown  = 300
+    target_value       = 70.0
+    scale_in_cooldown  = 600  # 10 min — prevents yo-yo scaling in bursty workloads
     scale_out_cooldown = 60
   }
 }
 
 # Application Auto Scaling for DynamoDB read capacity
 resource "aws_appautoscaling_target" "dynamo_read" {
-  max_capacity       = 80000
-  min_capacity       = 15000
+  count              = var.dynamo_billing_mode == "PROVISIONED" ? 1 : 0
+  max_capacity       = var.dynamo_max_capacity
+  min_capacity       = var.dynamo_min_capacity
   resource_id        = "table/${aws_dynamodb_table.idempotency.name}"
   scalable_dimension = "dynamodb:table:ReadCapacityUnits"
   service_namespace  = "dynamodb"
 }
 
 resource "aws_appautoscaling_policy" "dynamo_read" {
+  count              = var.dynamo_billing_mode == "PROVISIONED" ? 1 : 0
   name               = "json-pipeline-dynamo-read-scaling-${var.environment}"
   policy_type        = "TargetTrackingScaling"
-  resource_id        = aws_appautoscaling_target.dynamo_read.resource_id
-  scalable_dimension = aws_appautoscaling_target.dynamo_read.scalable_dimension
-  service_namespace  = aws_appautoscaling_target.dynamo_read.service_namespace
+  resource_id        = aws_appautoscaling_target.dynamo_read[0].resource_id
+  scalable_dimension = aws_appautoscaling_target.dynamo_read[0].scalable_dimension
+  service_namespace  = aws_appautoscaling_target.dynamo_read[0].service_namespace
 
   target_tracking_scaling_policy_configuration {
     predefined_metric_specification {
       predefined_metric_type = "DynamoDBReadCapacityUtilization"
     }
     target_value       = 70.0
-    scale_in_cooldown  = 300
+    scale_in_cooldown  = 600
     scale_out_cooldown = 60
   }
 }
@@ -480,19 +536,34 @@ resource "aws_iam_role_policy" "lambda" {
     Version = "2012-10-17"
     Statement = [
       {
+        # DA-08: Removed sqs:ChangeMessageVisibility — the Lambda event source
+        # mapping manages visibility internally. Granting this permission allows
+        # code running in Lambda to hide arbitrary queue messages for up to 12h.
         Effect   = "Allow"
-        Action   = ["sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes", "sqs:ChangeMessageVisibility"]
+        Action   = ["sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes"]
         Resource = aws_sqs_queue.main.arn
       },
       {
+        # CR-01: The DA-05 sharding fix writes manifests at
+        # batch-manifests/{shard}/{batch_id}.json — the previous single-wildcard
+        # ARN 'batch-manifests/*' does NOT match sub-paths (S3 ARN wildcards
+        # do not cross '/') causing AccessDenied on every manifest write.
+        # Fix: use double-wildcard '/*/*' to match the 2-level sharded path.
         Effect   = "Allow"
         Action   = ["s3:PutObject"]
-        Resource = "${aws_s3_bucket.output.arn}/batch-manifests/*"
+        Resource = "${aws_s3_bucket.output.arn}/batch-manifests/*/*"
       },
       {
+        # CR-10: Condition StringLike restricts the execution name to the
+        # expected 'batch-*' pattern. This prevents a code injection via SQS
+        # message body from starting arbitrarily named executions that could
+        # collide with or mask legitimate batch executions.
         Effect   = "Allow"
         Action   = ["states:StartExecution"]
         Resource = aws_sfn_state_machine.pipeline.arn
+        Condition = {
+          StringLike = { "states:Name" = "batch-*" }
+        }
       },
       {
         Effect   = "Allow"
@@ -507,10 +578,14 @@ resource "aws_iam_role_policy" "lambda" {
 # Lambda function
 # ──────────────────────────────────────────────────────────────────────────────
 
+# DA-11: Packaging the entire lambda/ directory (not just batch_aggregator.py) so
+# reaper.py and common/pipeline_logging.py are included in the same zip artefact.
+# Both Lambda functions (aggregator + reaper) use this single zip with different handlers.
 data "archive_file" "lambda" {
   type        = "zip"
-  source_file = "${path.module}/../lambda/batch_aggregator.py"
+  source_dir  = "${path.module}/../lambda"
   output_path = "${path.module}/.terraform/lambda.zip"
+  excludes    = ["__pycache__", "tests", ".pytest_cache"]
 }
 
 resource "aws_lambda_function" "aggregator" {
@@ -600,6 +675,126 @@ resource "aws_cloudwatch_metric_alarm" "sfn_failures" {
 }
 
 # ──────────────────────────────────────────────────────────────────────────────
+# DA-01 Fix: PROCESSING-ghost record reaper infrastructure
+# Triggered every 15 minutes by EventBridge. Scans DynamoDB for items stuck
+# in PROCESSING status and re-queues their s3_uri to a recovery SQS queue.
+# ──────────────────────────────────────────────────────────────────────────────
+
+# Recovery queue — receives s3_uris of stale PROCESSING files for re-ingestion
+resource "aws_sqs_queue" "recovery" {
+  name                      = "json-pipeline-recovery-${var.environment}"
+  message_retention_seconds = 1_209_600  # 14 days
+  kms_master_key_id         = aws_kms_key.pipeline.id
+}
+
+# IAM role for the reaper Lambda
+resource "aws_iam_role" "reaper_lambda" {
+  name = "json-pipeline-reaper-${var.environment}"
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect    = "Allow"
+      Principal = { Service = "lambda.amazonaws.com" }
+      Action    = "sts:AssumeRole"
+    }]
+  })
+}
+
+resource "aws_iam_role_policy_attachment" "reaper_basic" {
+  role       = aws_iam_role.reaper_lambda.name
+  policy_arn = "arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"
+}
+
+resource "aws_iam_role_policy" "reaper_lambda" {
+  role = aws_iam_role.reaper_lambda.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Sid      = "DynamoReaper"
+        Effect   = "Allow"
+        # CR-05: dynamodb:Query added — the reaper now uses GSI Query instead
+        # of full-table Scan. Both Query and Scan must be allowed because
+        # Scan is still needed as a fallback if the GSI is not yet provisioned.
+        Action   = ["dynamodb:Query", "dynamodb:Scan", "dynamodb:UpdateItem"]
+        Resource = [
+          aws_dynamodb_table.idempotency.arn,
+          "${aws_dynamodb_table.idempotency.arn}/index/status-claimed_at-index"
+        ]
+      },
+      {
+        Sid      = "SQSRecovery"
+        Effect   = "Allow"
+        Action   = ["sqs:SendMessage"]
+        Resource = aws_sqs_queue.recovery.arn
+      },
+      {
+        Sid      = "KMSDecrypt"
+        Effect   = "Allow"
+        Action   = ["kms:Decrypt", "kms:GenerateDataKey"]
+        Resource = aws_kms_key.pipeline.arn
+      }
+    ]
+  })
+}
+
+# Reaper Lambda — shares the same zip as batch_aggregator (reaper.handler entry point)
+resource "aws_lambda_function" "reaper" {
+  function_name    = "json-pipeline-reaper-${var.environment}"
+  role             = aws_iam_role.reaper_lambda.arn
+  handler          = "reaper.handler"
+  runtime          = "python3.12"
+  filename         = data.archive_file.lambda.output_path
+  source_code_hash = data.archive_file.lambda.output_base64sha256
+  timeout          = 300
+  memory_size      = 256
+
+  environment {
+    variables = {
+      DYNAMO_TABLE            = aws_dynamodb_table.idempotency.name
+      RECOVERY_QUEUE_URL      = aws_sqs_queue.recovery.url
+      INPUT_BUCKET            = var.input_bucket_name
+      STALE_THRESHOLD_MINUTES = "30"
+    }
+  }
+}
+
+# EventBridge rule — trigger reaper every 15 minutes
+resource "aws_cloudwatch_event_rule" "reaper" {
+  name                = "json-pipeline-reaper-${var.environment}"
+  description         = "DA-01: Triggers the ghost PROCESSING record reaper every 15 minutes"
+  schedule_expression = "rate(15 minutes)"
+}
+
+resource "aws_cloudwatch_event_target" "reaper" {
+  rule = aws_cloudwatch_event_rule.reaper.name
+  arn  = aws_lambda_function.reaper.arn
+}
+
+resource "aws_lambda_permission" "allow_eventbridge_reaper" {
+  statement_id  = "AllowEventBridgeInvokeReaper"
+  action        = "lambda:InvokeFunction"
+  function_name = aws_lambda_function.reaper.function_name
+  principal     = "events.amazonaws.com"
+  source_arn    = aws_cloudwatch_event_rule.reaper.arn
+}
+
+# Alarm when recovery queue has items (stale files found by reaper)
+resource "aws_cloudwatch_metric_alarm" "recovery_queue" {
+  alarm_name          = "json-pipeline-recovery-queue-${var.environment}"
+  comparison_operator = "GreaterThanThreshold"
+  evaluation_periods  = 1
+  metric_name         = "ApproximateNumberOfMessagesVisible"
+  namespace           = "AWS/SQS"
+  dimensions          = { QueueName = aws_sqs_queue.recovery.name }
+  period              = 300
+  statistic           = "Sum"
+  threshold           = 0
+  alarm_description   = "Reaper found stale PROCESSING files — review recovery queue and re-trigger ingestion"
+  alarm_actions       = [aws_sns_topic.alerts.arn]
+}
+
+# ──────────────────────────────────────────────────────────────────────────────
 # Outputs
 # ──────────────────────────────────────────────────────────────────────────────
 
@@ -609,3 +804,5 @@ output "emr_app_id"              { value = aws_emrserverless_application.pipelin
 output "state_machine_arn"       { value = aws_sfn_state_machine.pipeline.arn }
 output "idempotency_table_name"  { value = aws_dynamodb_table.idempotency.name }
 output "lambda_function_name"    { value = aws_lambda_function.aggregator.function_name }
+output "recovery_queue_url"      { value = aws_sqs_queue.recovery.url }
+output "reaper_function_name"    { value = aws_lambda_function.reaper.function_name }

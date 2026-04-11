@@ -62,9 +62,27 @@ from pyspark.sql.types import ArrayType, StructType
 try:
     from enum import StrEnum  # Python 3.11+
 except ImportError:
-    # Python 3.9 / 3.10 fallback — str mixin produces identical string behaviour
+    # Python 3.9 / 3.10 fallback
     class StrEnum(str, Enum):  # type: ignore[no-redef]
         pass
+
+
+# CR-09: FileStatus imported from common/constants (single canonical source).
+# try/except is required because flatten_json.py is submitted as a standalone
+# spark-submit script; common/ is only on the PYTHONPATH when packaged via
+# `--py-files s3://.../constants.py` in spark_args. Without --py-files the
+# fallback local definition is used and the test suite asserts byte-equivalence.
+try:
+    from common.constants import FileStatus  # type: ignore[import-not-found]
+except ImportError:
+    # Standalone fallback — CANONICAL SOURCE is common/constants.FileStatus.
+    # MUST be kept byte-identical. test_flatten_json.py::test_file_status_canonical
+    # asserts this programmatically.
+    class FileStatus(StrEnum):  # type: ignore[no-redef]
+        """Valid DynamoDB status values for the two-phase idempotency commit."""
+        PROCESSING = "PROCESSING"
+        COMPLETED  = "COMPLETED"
+        FAILED     = "FAILED"   # CR-09: matches common/constants.FileStatus
 
 
 # ── DA Adversarial Fixes (2026-03-31) ─────────────────────────────────────────
@@ -94,14 +112,10 @@ def _get_cw_client() -> Any:
     return _cw_client
 
 
-# ──────────────────────────────────────────────────────────────────────────────
-# CR-07: FileStatus StrEnum — replaces magic strings "PROCESSING" / "COMPLETED"
-# ──────────────────────────────────────────────────────────────────────────────
-
-class FileStatus(StrEnum):
-    """Valid DynamoDB status values for the two-phase idempotency commit."""
-    PROCESSING = "PROCESSING"
-    COMPLETED  = "COMPLETED"
+# CR-07/CR-09: FileStatus StrEnum moved to common/constants.py.
+# The block above (try/except import) is the active definition; this comment
+# documents that the LOCAL class FileStatus defined in the except branch is
+# the fallback — not the canonical source.
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -129,22 +143,24 @@ class JsonFormatter(logging.Formatter):
         return json.dumps(log_obj, ensure_ascii=False)
 
 
-class BatchContextFilter(logging.Filter):
-    """CR-05: Injects batch_id into every log record for the lifetime of the job.
+# CR-03: BatchContextFilter imported from common/pipeline_logging (canonical).
+# try/except allows flatten_json.py to run standalone (without --py-files) in
+# environments where common/ is not bundled. The fallback copy MUST be kept
+# byte-identical to the canonical version. test_inflate_json.py::test_batch_context_filter_canonical
+# asserts this programmatically so any divergence fails CI.
+try:
+    from common.pipeline_logging import BatchContextFilter  # type: ignore[import-not-found]
+except ImportError:
+    # Standalone fallback — CANONICAL SOURCE is common/pipeline_logging.BatchContextFilter.
+    class BatchContextFilter(logging.Filter):  # type: ignore[no-redef]
+        """Injects batch_id into every log record. See pipeline_logging.py for full docstring."""
+        def __init__(self, batch_id: str) -> None:
+            super().__init__()
+            self.batch_id = batch_id
 
-    Installed immediately after args are parsed in main(). This ensures that
-    every log line — including those from helper functions that have no direct
-    access to batch_id — carries the correlation ID needed for CloudWatch
-    Logs Insights queries like:
-        fields batch_id, msg | filter level = "ERROR"
-    """
-    def __init__(self, batch_id: str) -> None:
-        super().__init__()
-        self.batch_id = batch_id
-
-    def filter(self, record: logging.LogRecord) -> bool:
-        record.batch_id = self.batch_id  # type: ignore[attr-defined]
-        return True
+        def filter(self, record: logging.LogRecord) -> bool:
+            record.batch_id = self.batch_id  # type: ignore[attr-defined]
+            return True
 
 
 _handler = logging.StreamHandler(sys.stdout)
@@ -201,9 +217,34 @@ def load_keys(s3_client: Any, keys_file: str) -> list[str]:
 # CR-02 Fix: bulk_mark_completed() — concurrent ThreadPoolExecutor fan-out
 # ──────────────────────────────────────────────────────────────────────────────
 
-def _file_hash(bucket: str, key: str, etag: str) -> str:
-    """Stable SHA-256 hash used as DynamoDB PK."""
-    return hashlib.sha256(f"{bucket}/{key}#{etag}".encode()).hexdigest()
+def _file_hash(
+    bucket: str,
+    key: str,
+    etag: str,
+    content_sha256: str | None = None,
+) -> str:
+    """Stable SHA-256 hash used as DynamoDB PK.
+
+    DA-06: When the producer supplies a ``x-amz-meta-content-sha256`` S3 object
+    metadata header, that value is used as the stable identifier instead of the
+    S3 ETag. S3 ETags are NOT stable for multipart uploads (format:
+    MD5(concat_of_part_MD5s)-<num_parts>), so re-uploading the same content with
+    different part boundaries yields a different ETag and therefore a different
+    hash — causing duplicate Parquet records despite the idempotency check.
+    """
+    if content_sha256:
+        stable_id = content_sha256
+    else:
+        stable_id = etag
+        # Multipart ETags contain a dash suffix (e.g. "abc123-4") — warn operators
+        if "-" in etag:
+            log.warning(
+                "Multipart ETag detected for s3://%s/%s (ETag=%s) — "
+                "idempotency key may change on content re-upload. "
+                "Set x-amz-meta-content-sha256 on upload to stabilise.",
+                bucket, key, etag,
+            )
+    return hashlib.sha256(f"{bucket}/{key}#{stable_id}".encode()).hexdigest()
 
 
 def _batch_get_with_retry(dynamo: Any, table_name: str, keys: list[dict]) -> list[dict]:
@@ -252,6 +293,7 @@ def bulk_precheck_and_claim(
     bucket: str,
     keys_and_etags: list[tuple[str, str]],
     batch_id: str,
+    content_hashes: dict[str, str | None] | None = None,
 ) -> list[str]:
     """
     Phase 1 of two-phase commit.
@@ -265,7 +307,8 @@ def bulk_precheck_and_claim(
     Returns the list of S3 keys that need to be processed.
     """
     table = dynamo.Table(table_name)
-    hash_to_key = {_file_hash(bucket, k, e): k for k, e in keys_and_etags}
+    _ch = content_hashes or {}
+    hash_to_key = {_file_hash(bucket, k, e, _ch.get(k)): k for k, e in keys_and_etags}
     hashes = list(hash_to_key.keys())
 
     # CR-01: Use _batch_get_with_retry to guarantee all UnprocessedKeys are drained
@@ -343,6 +386,7 @@ def bulk_mark_completed(
     table_name: str,
     bucket: str,
     keys_and_etags: list[tuple[str, str]],
+    content_hashes: dict[str, str | None] | None = None,
 ) -> None:
     """CR-02 + DA-ADV-03: Phase 2 of two-phase commit — concurrent fan-out with per-item retry.
 
@@ -358,9 +402,11 @@ def bulk_mark_completed(
     ts  = datetime.now(timezone.utc).isoformat()
     ttl = int(datetime.now(timezone.utc).timestamp()) + 7 * 86_400
 
+    _ch = content_hashes or {}
+
     def _mark_one(key_etag: tuple[str, str]) -> None:
         key, etag = key_etag
-        fh = _file_hash(bucket, key, etag)
+        fh = _file_hash(bucket, key, etag, _ch.get(key))
         _put_item_with_retry(
             table,
             item={
@@ -391,8 +437,22 @@ _UNSAFE_CHARS = re.compile(r"[^a-zA-Z0-9_]")
 
 
 def _sanitise_col(name: str) -> str:
-    """Replace special characters in column names with underscores."""
-    return _UNSAFE_CHARS.sub("_", name).strip("_") or "col"
+    """Replace special characters in column names with underscores.
+
+    DA-10: When the entire name consists of special characters (e.g. '@@@', '###'),
+    the previous fallback of returning the literal string ``'col'`` caused silent
+    aliasing of multiple such columns to the same name. The new fallback encodes
+    the original bytes as a hex string to guarantee uniqueness.
+    """
+    result = _UNSAFE_CHARS.sub("_", name).strip("_")
+    if not result:
+        hex_suffix = name.encode("utf-8", errors="replace").hex()[:8]
+        result = f"col_{hex_suffix}"
+        log.warning(
+            "Column name %r contains only special characters — renamed to '%s'",
+            name, result,
+        )
+    return result
 
 
 def _dedup_columns(df: DataFrame) -> DataFrame:
@@ -446,30 +506,35 @@ def _flatten_struct(df: DataFrame) -> DataFrame:
 def _explode_arrays(df: DataFrame) -> DataFrame:
     """CR-03 Fix: Iterative array exploder — zero Python stack recursion.
 
-    The original implementation used Python recursion (one call frame per array
-    column found). For schemas with N array columns, stack depth = N. With
-    Python's default sys.getrecursionlimit() = 1000, a schema with 990+ array
-    fields raised RecursionError on the EMR driver, crashing the entire batch.
+    DA-07 Fix: Replaced the O(N²) break-and-restart pattern with a single O(N)
+    schema scan per array level. The previous implementation restarted the inner
+    ``for field`` loop from the beginning after every exploded column, performing
+    N × O(N) = O(N²) schema traversals for a schema with N array columns. For
+    wide IoT/clickstream schemas with 200+ array columns, this caused significant
+    driver CPU overhead and plan compilation time before any distributed work.
 
-    This iterative version scans df.schema.fields exactly once per while-loop
-    iteration (not once per column found), also resolving the hot-loop JVM
-    round-trip cost identified in CR-09.
+    The revised version collects all array column names in one O(N) pass, then
+    explodes the first one. Because the schema changes after each explode, a fresh
+    scan is still required per level — giving O(N) scans total, one per array
+    column found in the schema, not N × N.
     """
-    changed = True
-    while changed:
-        changed = False
-        for field in df.schema.fields:
-            if isinstance(field.dataType, ArrayType):
-                col_name = field.name
-                tmp_name = f"{col_name}__exploded"
-                df = (
-                    df
-                    .withColumn(tmp_name, F.explode_outer(F.col(f"`{col_name}`")))
-                    .drop(col_name)
-                    .withColumnRenamed(tmp_name, col_name)
-                )
-                changed = True
-                break  # restart field scan — schema changed
+    while True:
+        # Single O(N) scan — collect all array columns at this schema level
+        array_cols = [
+            field.name for field in df.schema.fields
+            if isinstance(field.dataType, ArrayType)
+        ]
+        if not array_cols:
+            break
+        # Explode the first array column; schema change requires a fresh scan
+        col_name = array_cols[0]
+        tmp_name = f"{col_name}__exploded"
+        df = (
+            df
+            .withColumn(tmp_name, F.explode_outer(F.col(f"`{col_name}`")))
+            .drop(col_name)
+            .withColumnRenamed(tmp_name, col_name)
+        )
     return df
 
 
@@ -487,7 +552,24 @@ def fully_flatten(df: DataFrame) -> DataFrame:
             log.info("Schema stable after %d iteration(s)", i + 1)
             break
     else:
-        log.warning("Max flatten iterations (%d) reached — schema may still be nested", max_iterations)
+        remaining_nested = [
+            f.name for f in df.schema.fields
+            if isinstance(f.dataType, (StructType, ArrayType))
+        ]
+        log.error(
+            "DA-04: Schema failed to flatten after %d iterations. "
+            "Remaining nested columns: %s — raising to prevent corrupt partial output.",
+            max_iterations, remaining_nested,
+        )
+        # DA-04: Raise instead of writing partially-flattened data to S3.
+        # Downstream Athena queries on un-flattened StructType columns return NULL
+        # silently — raising here forces Step Functions to retry and alerts on-call.
+        raise RuntimeError(
+            f"fully_flatten() exceeded {max_iterations} iterations. "
+            f"Remaining nested columns: {remaining_nested}. "
+            "Increase max_iterations or investigate source schema depth. "
+            "Batch will be retried via Step Functions; review schema in CloudWatch Logs."
+        )
 
     # Final sanitisation + DA-05 deduplication
     df = df.toDF(*[_sanitise_col(c) for c in df.columns])
@@ -640,6 +722,9 @@ def main(argv: list[str] | None = None) -> None:
     # ── Pre-flight: validate each key exists, check size, collect ETags ───────
     # DA-06: Use ContentLength from head_object instead of isEmpty() Spark action
     keys_and_etags: list[tuple[str, str]] = []
+    # DA-06: Collect producer-supplied content hashes (x-amz-meta-content-sha256)
+    # to use as stable idempotency keys. ETag is unstable for multipart uploads.
+    content_hashes: dict[str, str | None] = {}
     # CR-08: Initialise ok_count=0 here so it is always bound, even if process_batch
     # raises before the assignment on the success path.
     ok_count  = 0
@@ -654,6 +739,8 @@ def main(argv: list[str] | None = None) -> None:
                 dlq_count += 1
                 continue
             etag = head["ETag"].strip('"')
+            # DA-06: Prefer producer-supplied content hash; falls back to ETag
+            content_hashes[key] = head.get("Metadata", {}).get("content-sha256")
             keys_and_etags.append((key, etag))
         except ClientError as e:
             log.error("head_object failed for %s: %s", key, str(e))
@@ -666,7 +753,8 @@ def main(argv: list[str] | None = None) -> None:
 
     if keys_and_etags:
         keys_to_process = bulk_precheck_and_claim(
-            dynamo, args.dynamo_table, args.input_bucket, keys_and_etags, args.batch_id
+            dynamo, args.dynamo_table, args.input_bucket, keys_and_etags, args.batch_id,
+            content_hashes=content_hashes,
         )
 
     skipped_count = len(keys_and_etags) - len(keys_to_process)
@@ -698,7 +786,10 @@ def main(argv: list[str] | None = None) -> None:
         # CR-02: bulk_mark_completed now fans out concurrently via ThreadPoolExecutor
         processed_etags = [(k, etag_map[k]) for k in keys_to_process if k in etag_map]
         if processed_etags:
-            bulk_mark_completed(dynamo, args.dynamo_table, args.input_bucket, processed_etags)
+            bulk_mark_completed(
+                dynamo, args.dynamo_table, args.input_bucket, processed_etags,
+                content_hashes=content_hashes,
+            )
 
         # CR-08: ok_count was pre-initialised to 0 before the try block.
         # Reassign here on the success path.

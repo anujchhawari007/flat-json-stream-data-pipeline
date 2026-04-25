@@ -1,0 +1,8 @@
+# CDK application dependencies
+# These packages are for the CDK app itself (not the Lambda runtime).
+# Install with: pip install -r requirements.txt
+#
+# To regenerate with hash-locking for supply-chain security:
+#   pip-compile requirements.in --generate-hashes -o requirements.txt
+aws-cdk-lib>=2.130.0,<3.0.0
+constructs>=10.3.0,<11.0.0

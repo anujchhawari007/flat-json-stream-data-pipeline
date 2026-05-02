@@ -1,0 +1,12 @@
+# Runtime dependencies (bundled into Lambda layers / deployment packages)
+boto3>=1.34.0
+botocore>=1.34.0
+
+# Infrastructure
+aws-cdk-lib>=2.120.0
+constructs>=10.3.0
+
+# Dev / test
+pytest>=8.0.0
+pytest-cov>=5.0.0
+moto[s3,sqs,dynamodb]>=5.0.0

@@ -53,7 +53,7 @@ def _conditional_check_error():
 
 
 class TestDecisionOutcomes:
-    @patch("fraud_detection.rules.business_rules._get_blacklist_table")
+    @patch("fraud_detection.rules.business_rules._blacklist_table")
     @patch.object(de, "_sqs")
     @patch.object(de, "_events")
     @patch.object(de, "_txn_table")
@@ -62,12 +62,12 @@ class TestDecisionOutcomes:
         mock_table.update_item.return_value = {}
         mock_events.put_events.return_value = {}
         mock_sqs.send_message.return_value  = {}
-        mock_bl.return_value.get_item.return_value = {}
+        mock_bl.get_item.return_value = {}
 
         result = de.handler(_make_event(ml_score=0.92), None)
         assert result["decision"] == DecisionType.BLOCK
 
-    @patch("fraud_detection.rules.business_rules._get_blacklist_table")
+    @patch("fraud_detection.rules.business_rules._blacklist_table")
     @patch.object(de, "_sqs")
     @patch.object(de, "_events")
     @patch.object(de, "_txn_table")
@@ -76,12 +76,12 @@ class TestDecisionOutcomes:
         mock_table.update_item.return_value = {}
         mock_events.put_events.return_value = {}
         mock_sqs.send_message.return_value  = {}
-        mock_bl.return_value.get_item.return_value = {}
+        mock_bl.get_item.return_value = {}
 
         result = de.handler(_make_event(ml_score=0.65), None)
         assert result["decision"] == DecisionType.CHALLENGE
 
-    @patch("fraud_detection.rules.business_rules._get_blacklist_table")
+    @patch("fraud_detection.rules.business_rules._blacklist_table")
     @patch.object(de, "_sqs")
     @patch.object(de, "_events")
     @patch.object(de, "_txn_table")
@@ -90,21 +90,21 @@ class TestDecisionOutcomes:
         mock_table.update_item.return_value = {}
         mock_events.put_events.return_value = {}
         mock_sqs.send_message.return_value  = {}
-        mock_bl.return_value.get_item.return_value = {}
+        mock_bl.get_item.return_value = {}
 
         result = de.handler(_make_event(ml_score=0.20), None)
         assert result["decision"] == DecisionType.APPROVE
 
 
 class TestIdempotency:
-    @patch("fraud_detection.rules.business_rules._get_blacklist_table")
+    @patch("fraud_detection.rules.business_rules._blacklist_table")
     @patch.object(de, "_sqs")
     @patch.object(de, "_events")
     @patch.object(de, "_txn_table")
     def test_double_decision_race_handled_gracefully(self, mock_table, mock_events, mock_sqs, mock_bl):
         mock_table.get_item.return_value    = _dynamo_item()
         mock_table.update_item.side_effect  = _conditional_check_error()
-        mock_bl.return_value.get_item.return_value = {}
+        mock_bl.get_item.return_value = {}
 
         result = de.handler(_make_event(ml_score=0.20), None)
 
@@ -114,7 +114,7 @@ class TestIdempotency:
 
 
 class TestEventPublishing:
-    @patch("fraud_detection.rules.business_rules._get_blacklist_table")
+    @patch("fraud_detection.rules.business_rules._blacklist_table")
     @patch.object(de, "_sqs")
     @patch.object(de, "_events")
     @patch.object(de, "_txn_table")
@@ -123,7 +123,7 @@ class TestEventPublishing:
         mock_table.update_item.return_value = {}
         mock_events.put_events.return_value = {}
         mock_sqs.send_message.return_value  = {}
-        mock_bl.return_value.get_item.return_value = {}
+        mock_bl.get_item.return_value = {}
 
         de.handler(_make_event(ml_score=0.20), None)
 

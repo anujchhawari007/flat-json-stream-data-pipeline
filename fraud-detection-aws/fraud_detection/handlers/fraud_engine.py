@@ -19,13 +19,14 @@ from __future__ import annotations
 import base64
 import json
 import os
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import boto3
 from boto3.dynamodb.conditions import Key
 
+from fraud_detection.common.config import validate_env_vars
 from fraud_detection.common.constants import (
     ALERT_THRESHOLD,
     BLOCK_THRESHOLD,
@@ -37,25 +38,14 @@ from fraud_detection.common.logging_setup import TransactionContextFilter, setup
 from fraud_detection.ml import feature_engineering as fe
 from fraud_detection.ml.model_scorer import score_with_fallback
 from fraud_detection.models.risk import RiskAssessment
-from fraud_detection.models.transaction import Transaction, TransactionContext
+from fraud_detection.models.transaction import TransactionContext, transaction_from_dict
 
 log, _log_handler = setup_logging("fraud_engine")
 
-_REQUIRED_ENVS = ["SAGEMAKER_ENDPOINT_NAME", "FRAUD_TRANSACTIONS_TABLE", "EVENTBRIDGE_BUS_NAME"]
-for _var in _REQUIRED_ENVS:
-    if not os.environ.get(_var):
-        raise RuntimeError(f"Lambda misconfigured: required env var '{_var}' is not set.")
+validate_env_vars("SAGEMAKER_ENDPOINT_NAME", "FRAUD_TRANSACTIONS_TABLE", "EVENTBRIDGE_BUS_NAME")
 
-_dynamo_resource = boto3.resource("dynamodb")
-_txn_table       = _dynamo_resource.Table(os.environ["FRAUD_TRANSACTIONS_TABLE"])
-_events          = boto3.client("events")
-
-
-def _env(name: str, default: str | None = None) -> str:
-    val = os.environ.get(name, default)
-    if val is None:
-        raise RuntimeError(f"Required environment variable '{name}' is not set")
-    return val
+_txn_table = boto3.resource("dynamodb").Table(os.environ["FRAUD_TRANSACTIONS_TABLE"])
+_events    = boto3.client("events")
 
 
 def _query_velocity(user_id: str, hours: int) -> int:
@@ -69,25 +59,25 @@ def _query_velocity(user_id: str, hours: int) -> int:
     return resp.get("Count", 0)
 
 
-def _build_context(txn: Transaction) -> TransactionContext:
+def _build_context(txn) -> TransactionContext:
     """Fetch velocity counts in parallel to stay within 200ms P99 budget."""
     with ThreadPoolExecutor(max_workers=3) as pool:
         f1h  = pool.submit(_query_velocity, txn.user_id, 1)
         f24h = pool.submit(_query_velocity, txn.user_id, 24)
         f7d  = pool.submit(_query_velocity, txn.user_id, 7 * 24)
-        count_1h  = f1h.result()
-        count_24h = f24h.result()
-        count_7d  = f7d.result()
+        count_1h, count_24h, count_7d = f1h.result(), f24h.result(), f7d.result()
 
     return TransactionContext(
-        transaction=txn,
-        user_txn_count_1h=count_1h,
+        transaction       =txn,
+        user_txn_count_1h =count_1h,
         user_txn_count_24h=count_24h,
-        user_txn_count_7d=count_7d,
-        user_mean_amount=float(os.environ.get("_TEST_USER_MEAN", "100.0")),
-        user_stddev_amount=float(os.environ.get("_TEST_USER_STDDEV", "50.0")),
-        home_country=os.environ.get("_TEST_HOME_COUNTRY", "US"),
-        geo_risk_score=0.0,
+        user_txn_count_7d =count_7d,
+        # TODO: fetch from user-profile table (user_mean_amount, user_stddev_amount,
+        #       home_country, device_seen_before). Using safe defaults for now.
+        user_mean_amount  =100.0,
+        user_stddev_amount=50.0,
+        home_country      ="US",
+        geo_risk_score    =0.0,
         device_seen_before=True,
         device_trust_score=1.0,
     )
@@ -103,35 +93,17 @@ def _risk_level_from_score(score: float) -> RiskLevel:
     return RiskLevel.LOW
 
 
-def _deserialise_transaction(payload: dict) -> Transaction:
-    return Transaction(
-        transaction_id    =payload["transaction_id"],
-        user_id           =payload["user_id"],
-        amount            =float(payload["amount"]),
-        currency          =payload["currency"],
-        merchant_id       =payload["merchant_id"],
-        merchant_category =payload["merchant_category"],
-        timestamp         =datetime.fromisoformat(payload["timestamp"]),
-        ip_address        =payload["ip_address"],
-        device_fingerprint=payload["device_fingerprint"],
-        latitude          =float(payload.get("latitude", 0.0)),
-        longitude         =float(payload.get("longitude", 0.0)),
-        payment_method    =payload["payment_method"],
-        card_last4        =payload["card_last4"],
-    )
-
-
 def _process_record(record: dict) -> None:
     raw     = base64.b64decode(record["kinesis"]["data"])
     payload = json.loads(raw)
-    txn     = _deserialise_transaction(payload)
+    txn     = transaction_from_dict(payload)
 
     _log_handler.addFilter(TransactionContextFilter(txn.transaction_id))
     log.info("Analysing transaction amount=%.2f", txn.amount)
 
     ctx      = _build_context(txn)
     features = fe.extract_features(txn, ctx)
-    ml_score = score_with_fallback(features, _env("SAGEMAKER_ENDPOINT_NAME"))
+    ml_score = score_with_fallback(features, os.environ["SAGEMAKER_ENDPOINT_NAME"])
     risk_lvl = _risk_level_from_score(ml_score)
 
     assessment = RiskAssessment(
@@ -145,7 +117,7 @@ def _process_record(record: dict) -> None:
     _events.put_events(Entries=[{
         "Source":       "fraud-detection",
         "DetailType":   EventType.FRAUD_ANALYZED,
-        "EventBusName": _env("EVENTBRIDGE_BUS_NAME"),
+        "EventBusName": os.environ["EVENTBRIDGE_BUS_NAME"],
         "Detail":       json.dumps({
             "schema_version":  "1.0",
             "transaction_id":  assessment.transaction_id,

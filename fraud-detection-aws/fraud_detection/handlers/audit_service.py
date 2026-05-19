@@ -25,12 +25,12 @@ from typing import Any
 
 import boto3
 
+from fraud_detection.common.config import validate_env_vars
 from fraud_detection.common.logging_setup import TransactionContextFilter, setup_logging
 
 log, _log_handler = setup_logging("audit_service")
 
-if not os.environ.get("AUDIT_BUCKET"):
-    raise RuntimeError("Lambda misconfigured: required env var 'AUDIT_BUCKET' is not set.")
+validate_env_vars("AUDIT_BUCKET")
 
 _s3 = boto3.client("s3")
 

@@ -22,15 +22,13 @@ from typing import Any
 
 import boto3
 
+from fraud_detection.common.config import validate_env_vars
 from fraud_detection.common.constants import EventType, RiskLevel
 from fraud_detection.common.logging_setup import TransactionContextFilter, setup_logging
 
 log, _log_handler = setup_logging("risk_alerting")
 
-_REQUIRED_ENVS = ["ALERT_SNS_TOPIC_ARN", "CRITICAL_SNS_TOPIC_ARN"]
-for _var in _REQUIRED_ENVS:
-    if not os.environ.get(_var):
-        raise RuntimeError(f"Lambda misconfigured: required env var '{_var}' is not set.")
+validate_env_vars("ALERT_SNS_TOPIC_ARN", "CRITICAL_SNS_TOPIC_ARN")
 
 _sns = boto3.client("sns")
 

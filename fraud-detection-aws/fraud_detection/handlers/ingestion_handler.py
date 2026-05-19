@@ -25,29 +25,17 @@ import boto3
 from botocore.exceptions import ClientError
 
 from fraud_detection.common.aws_retry import _DYNAMO_RETRYABLE_CODES, with_retry
+from fraud_detection.common.config import validate_env_vars
 from fraud_detection.common.constants import EventType, FraudStatus
 from fraud_detection.common.logging_setup import TransactionContextFilter, setup_logging
 
 log, _handler = setup_logging("ingestion_handler")
 
-# ── Cold-start: validate required env vars ────────────────────────────────────
-_REQUIRED_ENVS = ["FRAUD_TRANSACTIONS_TABLE", "KINESIS_STREAM_NAME", "EVENTBRIDGE_BUS_NAME"]
-for _var in _REQUIRED_ENVS:
-    if not os.environ.get(_var):
-        raise RuntimeError(f"Lambda misconfigured: required env var '{_var}' is not set.")
+validate_env_vars("FRAUD_TRANSACTIONS_TABLE", "KINESIS_STREAM_NAME", "EVENTBRIDGE_BUS_NAME")
 
-# ── Module-level boto3 clients (connection reuse across warm invocations) ─────
-_dynamo   = boto3.resource("dynamodb").Table(os.environ["FRAUD_TRANSACTIONS_TABLE"])
-_kinesis  = boto3.client("kinesis")
-_events   = boto3.client("events")
-
-
-def _env(name: str, default: str | None = None) -> str:
-    val = os.environ.get(name, default)
-    if val is None:
-        raise RuntimeError(f"Required environment variable '{name}' is not set")
-    return val
-
+_dynamo  = boto3.resource("dynamodb").Table(os.environ["FRAUD_TRANSACTIONS_TABLE"])
+_kinesis = boto3.client("kinesis")
+_events  = boto3.client("events")
 
 _REQUIRED_FIELDS: dict[str, type] = {
     "user_id":            str,
@@ -128,7 +116,7 @@ def _build_event_payload(txn_id: str, body: dict, now: datetime) -> dict:
 
 def _publish_to_kinesis(txn_id: str, payload: dict) -> None:
     _kinesis.put_record(
-        StreamName=_env("KINESIS_STREAM_NAME"),
+        StreamName=os.environ["KINESIS_STREAM_NAME"],
         Data=json.dumps(payload).encode(),
         PartitionKey=txn_id,
     )
@@ -139,7 +127,7 @@ def _publish_to_eventbridge(payload: dict) -> None:
         "Source":       "fraud-detection",
         "DetailType":   EventType.TRANSACTION_SUBMITTED,
         "Detail":       json.dumps(payload),
-        "EventBusName": _env("EVENTBRIDGE_BUS_NAME"),
+        "EventBusName": os.environ["EVENTBRIDGE_BUS_NAME"],
     }])
 
 

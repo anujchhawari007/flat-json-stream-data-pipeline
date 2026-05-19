@@ -2,16 +2,10 @@
 from __future__ import annotations
 
 import dataclasses
-import sys
 from datetime import datetime
 
-# slots=True (Python 3.10+) reduces per-instance memory ~30%; ignored on 3.9.
-_DATACLASS_KWARGS: dict = {"frozen": True}
-if sys.version_info >= (3, 10):
-    _DATACLASS_KWARGS["slots"] = True
 
-
-@dataclasses.dataclass(**_DATACLASS_KWARGS)
+@dataclasses.dataclass(frozen=True)
 class Transaction:
     """Immutable representation of a single payment transaction."""
     transaction_id:     str
@@ -29,7 +23,7 @@ class Transaction:
     card_last4:         str
 
 
-@dataclasses.dataclass(**_DATACLASS_KWARGS)
+@dataclasses.dataclass(frozen=True)
 class TransactionContext:
     """Enriched transaction with pre-fetched user history for feature engineering.
 
@@ -47,3 +41,22 @@ class TransactionContext:
     geo_risk_score:       float
     device_seen_before:   bool
     device_trust_score:   float
+
+
+def transaction_from_dict(payload: dict) -> Transaction:
+    """Deserialise a Transaction from a dict (Kinesis payload or DynamoDB item)."""
+    return Transaction(
+        transaction_id    =payload["transaction_id"],
+        user_id           =payload["user_id"],
+        amount            =float(payload["amount"]),
+        currency          =payload["currency"],
+        merchant_id       =payload["merchant_id"],
+        merchant_category =payload["merchant_category"],
+        timestamp         =datetime.fromisoformat(payload["timestamp"]),
+        ip_address        =payload["ip_address"],
+        device_fingerprint=payload["device_fingerprint"],
+        latitude          =float(payload.get("latitude", 0.0)),
+        longitude         =float(payload.get("longitude", 0.0)),
+        payment_method    =payload["payment_method"],
+        card_last4        =payload["card_last4"],
+    )

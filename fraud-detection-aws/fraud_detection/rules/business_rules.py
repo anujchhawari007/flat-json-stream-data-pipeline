@@ -13,11 +13,9 @@ from __future__ import annotations
 
 import logging
 import os
-from typing import Any
 
 import boto3
 from botocore.config import Config
-from botocore.exceptions import ClientError
 
 from fraud_detection.models.transaction import Transaction, TransactionContext
 
@@ -31,29 +29,20 @@ _BLACKLIST_CLIENT_CONFIG = Config(
     retries={"max_attempts": 0},
 )
 
-_blacklist_table: Any = None
-
-
-def _get_blacklist_table() -> Any:
-    global _blacklist_table
-    if _blacklist_table is None:
-        table_name = os.environ.get("FRAUD_BLACKLIST_TABLE", "fraud_blacklist")
-        _blacklist_table = boto3.resource(
-            "dynamodb", config=_BLACKLIST_CLIENT_CONFIG
-        ).Table(table_name)
-    return _blacklist_table
+# Initialized at cold start; same pattern as every other handler client.
+_blacklist_table = boto3.resource(
+    "dynamodb", config=_BLACKLIST_CLIENT_CONFIG
+).Table(os.environ.get("FRAUD_BLACKLIST_TABLE", "fraud_blacklist"))
 
 
 # ─── Individual rule functions ────────────────────────────────────────────────
 
 def _velocity_limit_1h(t: Transaction, ctx: TransactionContext) -> bool:
-    limit = int(os.environ.get("MAX_TXN_PER_HOUR", "10"))
-    return ctx.user_txn_count_1h > limit
+    return ctx.user_txn_count_1h > int(os.environ.get("MAX_TXN_PER_HOUR", "10"))
 
 
 def _amount_threshold(t: Transaction, ctx: TransactionContext) -> bool:
-    limit = float(os.environ.get("MAX_SINGLE_AMOUNT", "10000"))
-    return t.amount > limit
+    return t.amount > float(os.environ.get("MAX_SINGLE_AMOUNT", "10000"))
 
 
 def _foreign_transaction(t: Transaction, ctx: TransactionContext) -> bool:
@@ -66,7 +55,7 @@ def _foreign_transaction(t: Transaction, ctx: TransactionContext) -> bool:
 def _blacklisted_merchant(t: Transaction, ctx: TransactionContext) -> bool:
     """DynamoDB lookup — fail-open (returns False) on any error or timeout."""
     try:
-        resp = _get_blacklist_table().get_item(
+        resp = _blacklist_table.get_item(
             Key={"entity_id": t.merchant_id, "entity_type": "MERCHANT"},
         )
         return "Item" in resp

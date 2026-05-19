@@ -13,24 +13,8 @@ from fraud_detection.rules.business_rules import (
     _new_device_high_amount,
     _blacklisted_merchant,
 )
-from fraud_detection.models.transaction import Transaction, TransactionContext
-
-
-def _ctx(txn, **overrides):
-    defaults = dict(
-        transaction       =txn,
-        user_txn_count_1h =2,
-        user_txn_count_24h=5,
-        user_txn_count_7d =15,
-        user_mean_amount  =100.0,
-        user_stddev_amount=30.0,
-        home_country      ="US",
-        geo_risk_score    =0.1,
-        device_seen_before=True,
-        device_trust_score=0.9,
-    )
-    defaults.update(overrides)
-    return TransactionContext(**defaults)
+from fraud_detection.models.transaction import TransactionContext
+from helpers import make_context as _ctx
 
 
 class TestVelocityRule:
@@ -48,11 +32,6 @@ class TestVelocityRule:
 class TestAmountThresholdRule:
     def test_exceeds_threshold(self, fake_transaction, monkeypatch):
         monkeypatch.setenv("MAX_SINGLE_AMOUNT", "10000")
-        from dataclasses import replace
-        large_txn = Transaction(
-            **{f: getattr(fake_transaction, f) for f in fake_transaction.__dataclass_fields__},  # type: ignore
-        )
-        # Replace amount — create new frozen dataclass
         import dataclasses
         large_txn = dataclasses.replace(fake_transaction, amount=15000.0)
         assert _amount_threshold(large_txn, _ctx(large_txn)) is True
@@ -89,18 +68,14 @@ class TestNewDeviceHighAmountRule:
 
 
 class TestBlacklistRule:
-    @patch("fraud_detection.rules.business_rules._get_blacklist_table")
-    def test_blacklisted_merchant_flagged(self, mock_get_table, fake_transaction, fake_context):
-        mock_table = MagicMock()
+    @patch("fraud_detection.rules.business_rules._blacklist_table")
+    def test_blacklisted_merchant_flagged(self, mock_table, fake_transaction, fake_context):
         mock_table.get_item.return_value = {"Item": {"entity_id": "merch-001"}}
-        mock_get_table.return_value = mock_table
         assert _blacklisted_merchant(fake_transaction, fake_context) is True
 
-    @patch("fraud_detection.rules.business_rules._get_blacklist_table")
-    def test_blacklist_lookup_failure_is_fail_open(self, mock_get_table, fake_transaction, fake_context):
-        mock_table = MagicMock()
+    @patch("fraud_detection.rules.business_rules._blacklist_table")
+    def test_blacklist_lookup_failure_is_fail_open(self, mock_table, fake_transaction, fake_context):
         mock_table.get_item.side_effect = Exception("DynamoDB timeout")
-        mock_get_table.return_value = mock_table
         assert _blacklisted_merchant(fake_transaction, fake_context) is False
 
 

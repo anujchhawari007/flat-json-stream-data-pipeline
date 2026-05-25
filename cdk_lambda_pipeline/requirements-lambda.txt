@@ -1,0 +1,11 @@
+# Lambda function runtime dependencies
+# These are bundled into the Lambda deployment package when using
+# Code.from_asset() with a bundling option, or pre-installed separately.
+#
+# NOTE: Python 3.12 Lambda runtime already ships boto3 >= 1.34.
+# Pinning here ensures local development matches the runtime version.
+#
+# To install for local testing:
+#   pip install -r requirements-lambda.txt
+boto3>=1.34.0,<2.0.0
+botocore>=1.34.0,<2.0.0

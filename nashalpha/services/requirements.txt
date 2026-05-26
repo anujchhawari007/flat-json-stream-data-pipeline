@@ -1,0 +1,8 @@
+boto3>=1.34
+botocore>=1.34
+requests>=2.31
+lxml>=5.1
+beautifulsoup4>=4.12
+playwright>=1.43
+datasketch>=1.6        # MinHash / LSH for news dedup
+pytest>=8.0
